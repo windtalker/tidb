@@ -1633,6 +1633,36 @@ func TestMaterializedViewRefreshNextUnixSecondsOnlyUpdatesForInternalSQL(t *test
 	)).Check(testkit.Rows("complete delta apply auto"))
 }
 
+func TestMaterializedViewRefreshScheduleRecoveryOnLoad(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_schedule_recovery (g int not null)")
+	tk.MustExec("create materialized view log on t_schedule_recovery (g)")
+	tk.MustExec("insert into t_schedule_recovery values (1)")
+	tk.MustExec("create materialized view mv_schedule_recovery (g, cnt) refresh fast as select g, count(*) from t_schedule_recovery group by g")
+	mv, err := dom.InfoSchema().TableByName(context.Background(), pmodel.NewCIStr("test"), pmodel.NewCIStr("mv_schedule_recovery"))
+	require.NoError(t, err)
+	mviewID := mv.Meta().ID
+	queryNext := fmt.Sprintf("select NEXT_REFRESH_UNIX_SECONDS from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mviewID)
+
+	tkLock := testkit.NewTestKit(t, store)
+	tkLock.MustExec("begin pessimistic")
+	defer tkLock.MustExec("rollback")
+	tkLock.MustQuery(fmt.Sprintf("%s for update", queryNext)).Check(testkit.Rows("<nil>"))
+	tk.MustExec("alter materialized view mv_schedule_recovery refresh next cast('2099-01-01 00:00:00' as datetime)")
+	tk.MustQuery("show warnings").CheckContain("due to row lock contention")
+	tk.MustQuery(queryNext).Check(testkit.Rows("<nil>"))
+
+	// Start a fresh service after ALTER; recovery must not depend on that event.
+	tkLock.MustExec("rollback")
+	require.NoError(t, dom.StartMVService())
+	expectedNext := strconv.FormatInt(time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), 10)
+	require.Eventually(t, func() bool {
+		return fmt.Sprint(tk.MustQuery(queryNext).Rows()[0][0]) == expectedNext
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
 func TestMaterializedViewRefreshScheduleDurationOnlyForInternalSQL(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)

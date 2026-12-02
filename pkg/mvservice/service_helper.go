@@ -67,6 +67,7 @@ type serviceHelper struct {
 	statsHandleGetter     func() statstypes.StatsHandle
 	sysProcTracker        sysproctrack.Tracker
 	isAutoAnalyzeStopped  func() bool
+	refreshTaskOwner      func(int64) bool
 
 	reportCache struct {
 		refresh     taskExecutorReportCache
@@ -1773,12 +1774,11 @@ func (h *serviceHelper) AnalyzeMVLog(ctx context.Context, sysSessionPool basic.S
 	return err
 }
 
-// LoadAllTiDBMVRefresh loads all scheduled MV refresh tasks from metadata.
-func (*serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mviewTask, error) {
+// LoadAllTiDBMVRefresh loads scheduled MV refresh tasks and repairs missing next times owned by this node.
+func (h *serviceHelper) LoadAllTiDBMVRefresh(ctx context.Context, sysSessionPool basic.SessionPool) (map[int64]*mviewTask, error) {
 	const sql = `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
 FROM mysql.tidb_mview_refresh_info AS i
-LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
-WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID`
 	se, err := sysSessionPool.Get()
 	if err != nil {
 		return nil, err
@@ -1792,14 +1792,34 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
 	}
 	newPending := make(map[int64]*mviewTask, len(rows))
 	for _, row := range rows {
-		if row.IsNull(0) || row.IsNull(1) {
+		if row.IsNull(1) {
 			continue
 		}
 		mviewID := row.GetInt64(1)
 		if mviewID <= 0 {
 			continue
 		}
-		nextRefresh := mvsUnix(row.GetInt64(0), 0)
+		var nextUnixSeconds int64
+		if row.IsNull(0) {
+			// Ownership filtering normally follows loading. Only the responsible
+			// node should try to initialize a missing persisted schedule.
+			if h.refreshTaskOwner == nil || !h.refreshTaskOwner(mviewID) {
+				continue
+			}
+			next, err := restoreMissingMVRefreshSchedule(ctx, sctx, mviewID)
+			if err != nil {
+				logutil.BgLogger().Warn("restore missing materialized view refresh schedule failed",
+					zap.Int64("mviewID", mviewID), zap.Error(err))
+				continue
+			}
+			if next == nil {
+				continue
+			}
+			nextUnixSeconds = *next
+		} else {
+			nextUnixSeconds = row.GetInt64(0)
+		}
+		nextRefresh := mvsUnix(nextUnixSeconds, 0)
 		var lastSuccessReadTSO uint64
 		var lastSuccessTime time.Time
 		if !row.IsNull(2) {
@@ -1834,6 +1854,100 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
 		newPending[mviewID] = m
 	}
 	return newPending, nil
+}
+
+func restoreMissingMVRefreshSchedule(ctx context.Context, sctx sessionctx.Context, mviewID int64) (*int64, error) {
+	loadScheduledView := func() *meta.TableInfo {
+		is := sctx.GetDomainInfoSchema().(infoschema.InfoSchema)
+		tbl, ok := is.TableByID(ctx, mviewID)
+		if !ok {
+			return nil
+		}
+		info := tbl.Meta()
+		if info.State != meta.StatePublic || info.MaterializedView == nil ||
+			!info.MaterializedView.GetInitBuildState().IsReady() || strings.TrimSpace(info.MaterializedView.RefreshNext) == "" {
+			return nil
+		}
+		return info
+	}
+	initialInfo := loadScheduledView()
+	if initialInfo == nil {
+		return nil, nil
+	}
+	schemaName, viewName, _, _, found, err := resolveMVIdentityByID(ctx, sctx, mviewID)
+	if err != nil || !found {
+		return nil, err
+	}
+	sqlExec := sctx.GetSQLExecutor()
+	if _, err := sqlExec.ExecuteInternal(ctx, "BEGIN PESSIMISTIC"); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = sqlExec.ExecuteInternal(ctx, "ROLLBACK")
+		}
+	}()
+	// Register the MV's metadata lock before locking its info row, so an ALTER
+	// cannot replace the schedule while this transaction initializes it.
+	readViewSQL := sqlescape.MustEscapeSQL("SELECT 1 FROM %n.%n LIMIT 0", schemaName, viewName)
+	if _, err := execRestrictedSQLWithSession(ctx, sctx, readViewSQL, nil); err != nil {
+		return nil, err
+	}
+	rows, err := execRestrictedSQLWithSession(ctx, sctx,
+		"SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT", []any{mviewID})
+	if err != nil {
+		if storeerr.ErrLockAcquireFailAndNoWaitSet.Equal(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if !rows[0].IsNull(0) {
+		next := rows[0].GetInt64(0)
+		return &next, nil
+	}
+	info := loadScheduledView()
+	if info == nil || info.DBID != initialInfo.DBID || info.Name.L != viewName {
+		return nil, nil
+	}
+	next, err := deriveMissingMVRefreshNextTime(ctx, sctx, info.MaterializedView)
+	if err != nil || next == nil {
+		return nil, err
+	}
+	if _, err := execRestrictedSQLWithSession(ctx, sctx,
+		"UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?", []any{*next, mviewID}); err != nil {
+		return nil, err
+	}
+	if _, err := sqlExec.ExecuteInternal(ctx, "COMMIT"); err != nil {
+		return nil, err
+	}
+	committed = true
+	return next, nil
+}
+
+func deriveMissingMVRefreshNextTime(ctx context.Context, sctx sessionctx.Context, info *meta.MaterializedViewInfo) (*int64, error) {
+	if startExpr := strings.TrimSpace(info.RefreshStartWith); startExpr != "" {
+		startAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, "", startExpr, info.RefreshScheduleSQLMode)
+		if err != nil || startAt == nil {
+			return nil, err
+		}
+		startTime, err := startAt.GoTime(time.UTC)
+		if err != nil {
+			return nil, err
+		}
+		// Match DDL initialization: a future START WITH takes priority over NEXT.
+		if !startTime.Before(mvsNow().Add(10 * time.Second)) {
+			return expression.MaterializedScheduleTimeToUnixSeconds(startAt)
+		}
+	}
+	nextAt, _, err := expression.DeriveMaterializedScheduleNextTime(ctx, sctx, "", info.RefreshNext, info.RefreshScheduleSQLMode)
+	if err != nil {
+		return nil, err
+	}
+	return expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
 }
 
 // execRCRestrictedSQLWithSessionPool executes restricted SQL with a borrowed session.
@@ -1905,6 +2019,7 @@ func RegisterMVService(
 	helper := newServiceHelper(statsHandleGetter, sysProcTracker)
 	helper.isAutoAnalyzeStopped = isAutoAnalyzeStopped
 	mvService := NewMVService(ctx, se, helper, cfg)
+	helper.refreshTaskOwner = mvService.sch.AvailableInt64
 	mvService.NotifyDDLChange() // Trigger one startup refresh so in-memory state catches up with metadata.
 
 	// The notifier callback runs on the DDL owner only.

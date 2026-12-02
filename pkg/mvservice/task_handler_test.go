@@ -28,10 +28,12 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/kv"
 	meta "github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
@@ -66,8 +68,7 @@ const (
 	testSQLUpdatePurgeNextTime    = `UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?`
 	testSQLFetchMVRefresh         = `SELECT i.NEXT_REFRESH_UNIX_SECONDS, i.MVIEW_ID, i.LAST_SUCCESS_READ_TSO, a.ALERT_LEVEL, a.LAST_SUCCESS_SNAPSHOT_TIME
 FROM mysql.tidb_mview_refresh_info AS i
-LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID
-WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL`
+LEFT JOIN mysql.tidb_mview_refresh_alert AS a ON a.MVIEW_ID = i.MVIEW_ID`
 )
 
 var (
@@ -2038,6 +2039,126 @@ func TestServerHelperLoadAllTiDBMVRefresh(t *testing.T) {
 	require.Equal(t, mvsUnixMilli(oracle.ExtractPhysical(223456789)), m102.lastSuccessTime)
 	require.Empty(t, m102.persistedAlertLevel)
 	require.False(t, m102.persistedAlertSnapshotMatches)
+
+	t.Run("initialize missing schedule while loading", func(t *testing.T) {
+		installMockTimeForTest(t)
+		next := mvsNow().UTC().Add(time.Hour)
+		// This package has no planner dependency to initialize BuildSimpleExpr.
+		// Bind the builder for the literal DATETIME expressions in this fixture.
+		originalBuilder := expression.BuildSimpleExpr
+		expression.BuildSimpleExpr = func(_ expression.BuildContext, node ast.ExprNode, _ ...expression.BuildOption) (expression.Expression, error) {
+			cast, ok := node.(*ast.FuncCastExpr)
+			require.True(t, ok)
+			value := cast.Expr.(ast.ValueExpr).GetValue()
+			result := &expression.Constant{RetType: types.NewFieldType(mysql.TypeDatetime)}
+			if value == nil {
+				return result, nil
+			}
+			parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value.(string), time.UTC)
+			if err != nil {
+				return nil, err
+			}
+			result.Value = types.NewTimeDatum(types.NewTime(types.FromGoTime(parsed), mysql.TypeDatetime, 0))
+			return result, nil
+		}
+		t.Cleanup(func() { expression.BuildSimpleExpr = originalBuilder })
+		scheduled := &meta.TableInfo{ID: 101, Name: pmodel.NewCIStr("mv"), State: meta.StatePublic,
+			MaterializedView: &meta.MaterializedViewInfo{
+				RefreshNext: fmt.Sprintf("CAST('%s' AS DATETIME)", next.Format("2006-01-02 15:04:05")),
+			}}
+		withMockInfoSchema(t,
+			scheduled,
+			&meta.TableInfo{ID: 102, Name: pmodel.NewCIStr("mv_other"), State: meta.StatePublic,
+				MaterializedView: &meta.MaterializedViewInfo{RefreshNext: "NOW()"}},
+		)
+		newService := func(se *recordingSessionContext) *MVService {
+			svc := RegisterMVService(context.Background(),
+				func(notifier.HandlerID, notifier.SchemaChangeHandler) {},
+				recordingSessionPool{se: se}, nil, nil, nil,
+				func() { t.Fatal("schedule recovery must not require a DDL notification") },
+			)
+			t.Cleanup(svc.closeTaskExecutors)
+			setTaskOwnersForTest(svc, map[int64]uint32{101: 5, 102: 20})
+			return svc
+		}
+		missingRows := []chunk.Row{
+			chunk.MutRowFromValues(nil, int64(101), uint64(123456789), nil, nil).ToRow(),
+			chunk.MutRowFromValues(nil, int64(102), uint64(223456789), nil, nil).ToRow(),
+		}
+		lockedSession := newRecordingSessionContext()
+		lockedSession.restrictedRows[testSQLFetchMVRefresh] = missingRows
+		lockedSession.restrictedErrs[testSQLLockMVNextTime] = storeerr.ErrLockAcquireFailAndNoWaitSet
+		got, err := newService(lockedSession).fetchAllTiDBMVRefresh()
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.NotContains(t, lockedSession.executedRestrictedSQL, testSQLUpdateMVNextTime)
+		var lockedIDs []any
+		for i, sql := range lockedSession.executedRestrictedSQL {
+			if sql == testSQLLockMVNextTime {
+				lockedIDs = append(lockedIDs, lockedSession.executedRestrictedArg[i][0])
+			}
+		}
+		require.Equal(t, []any{int64(101)}, lockedIDs)
+
+		// A new owner rediscovers the persisted NULL after the old owner exits.
+		retrySession := newRecordingSessionContext()
+		retrySession.restrictedRows[testSQLFetchMVRefresh] = missingRows[:1]
+		retrySession.restrictedRows[testSQLLockMVNextTime] = []chunk.Row{chunk.MutRowFromValues(nil).ToRow()}
+		svc := newService(retrySession)
+		svc.sch.mu.Lock()
+		svc.sch.ID = "nodeB"
+		svc.sch.rebuildLocked(map[string]serverInfo{"nodeB": {ID: "nodeB"}})
+		svc.sch.mu.Unlock()
+		got, err = svc.fetchAllTiDBMVRefresh()
+		require.NoError(t, err)
+		require.Contains(t, got, int64(101))
+		require.Equal(t, mvsUnix(next.Unix(), 0), got[101].nextRefresh)
+		require.Equal(t, next.UnixMilli(), got[101].orderTs)
+		require.Contains(t, retrySession.executedSQL, "COMMIT")
+		require.Contains(t, retrySession.executedRestrictedSQL, testSQLUpdateMVNextTime)
+		for i, sql := range retrySession.executedRestrictedSQL {
+			if sql == testSQLUpdateMVNextTime {
+				require.Equal(t, []any{next.Unix(), int64(101)}, retrySession.executedRestrictedArg[i])
+			}
+		}
+
+		for _, tt := range []struct {
+			name       string
+			start      string
+			next       string
+			lockedNext any
+			wantNext   time.Time
+		}{
+			{name: "no NEXT"},
+			{name: "NULL expression", next: "CAST(NULL AS DATETIME)"},
+			{name: "future START WITH", start: fmt.Sprintf("CAST('%s' AS DATETIME)", next.Add(time.Hour).Format("2006-01-02 15:04:05")),
+				next: scheduled.MaterializedView.RefreshNext, wantNext: next.Add(time.Hour)},
+			{name: "concurrently initialized", next: scheduled.MaterializedView.RefreshNext,
+				lockedNext: next.Add(2 * time.Hour).Unix(), wantNext: next.Add(2 * time.Hour)},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				original := *scheduled.MaterializedView
+				t.Cleanup(func() { *scheduled.MaterializedView = original })
+				scheduled.MaterializedView.RefreshStartWith = tt.start
+				scheduled.MaterializedView.RefreshNext = tt.next
+				se := newRecordingSessionContext()
+				se.restrictedRows[testSQLFetchMVRefresh] = missingRows[:1]
+				se.restrictedRows[testSQLLockMVNextTime] = []chunk.Row{chunk.MutRowFromValues(tt.lockedNext).ToRow()}
+				got, err := newService(se).fetchAllTiDBMVRefresh()
+				require.NoError(t, err)
+				if tt.wantNext.IsZero() {
+					require.Empty(t, got)
+					require.NotContains(t, se.executedRestrictedSQL, testSQLUpdateMVNextTime)
+				} else {
+					require.Contains(t, got, int64(101))
+					require.Equal(t, mvsUnix(tt.wantNext.Unix(), 0), got[101].nextRefresh)
+					if tt.lockedNext != nil {
+						require.NotContains(t, se.executedRestrictedSQL, testSQLUpdateMVNextTime)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestMVServiceRefreshAlertRestoresMissingPersistedState(t *testing.T) {
