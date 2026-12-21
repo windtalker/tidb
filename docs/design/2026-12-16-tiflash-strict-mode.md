@@ -3,6 +3,7 @@
 This investigation records where materialized view (MV) refresh can commit a result that TiDB would reject. The first goal is to enforce errors during TiFlash evaluation while preserving successful writes. Warning collection, warning order, identical error codes and message text are outside this phase. No execution behavior changes in this document.
 
 - [Implementation plan, test commands and rollout checks](2026-12-16-tiflash-strict-mode/implementation.md)
+- [Short-circuit evaluation, 36 root predicates and refresh request signatures](2026-12-16-tiflash-strict-mode/short-circuit.md)
 - [Refresh cases, inputs and observed rows](2026-12-16-tiflash-strict-mode/refresh.md)
 - [Request compatibility experiment](2026-12-16-tiflash-strict-mode/compatibility.md)
 - [Pushdown candidates and CAST mappings](2026-12-16-tiflash-strict-mode/coverage.md)

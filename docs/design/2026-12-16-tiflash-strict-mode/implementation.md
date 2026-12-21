@@ -12,8 +12,9 @@ This is a living ExecPlan governed by [PLANS.md](../../../PLANS.md). Update the 
 
 - [x] (2026-12-21 06:43Z) Compare TiDB root writes with controls, inspect both refresh plans and decode serialized TiFlash requests before dispatch.
 - [x] (2026-12-21 07:00Z) Rebase the investigation onto TiDB `9fcb9b887d` and separate the current baseline from the original cluster results.
+- [x] (2026-12-21 07:21Z) Reproduce the [36 short-circuit predicates](short-circuit.md) on a four-column fixture and verify their signatures on both refresh paths.
 - [ ] 1. Define request-level error decisions and test missing fields in TiFlash.
-- [ ] 2. Restrict throwing expressions to required rows, including generated conditional expressions.
+- [ ] 2. Reuse the existing masks for `multiIf`, `coalesce` and `elt`, check the IN rewrite and fix constant JSON path parsing.
 - [ ] 3. Align explicit and implicit conversions, including the input of partial SUM.
 - [ ] 4. Fix arithmetic, temporal, network and size checks in independently testable batches.
 - [ ] 5. Populate the two existing request fields in TiDB and verify the wire boundary.
@@ -34,16 +35,18 @@ TiDB testkit marked the source, change log and view as replicated. Of 268 attemp
 
 The audit measured TiDB and the outgoing request. It did not execute TiFlash. Keep this evidence separate from the [90 original cases on a real cluster](refresh.md#results). A plan showing an engine name alone gives no proof that a particular expression ran there.
 
+In a separate [short-circuit audit](short-circuit.md), 19 of 36 predicates differed between TiDB vectorized and scalar writes on at least one input. For example, two rows can select different ELT options. Vectorized execution can evaluate the first option on both rows and fail on the row that selected the second. Both refresh methods carried the same [target expression tree](short-circuit.md#request-signatures) for every predicate.
+
 ## Decision Log
 
 - **2026-12-21 · MV scope.** Implement the receiver first using constructed requests. Send the extra fields only to TiFlash for MV maintenance with INSERT semantics in the first rollout. This narrows the earlier engine-wide proposal because the [compatibility experiment](compatibility.md) found 12 changed TiKV outcomes in 19 probes when SQL mode was sent globally. Keep ordinary DML eligibility and TiKV requests unchanged.
-- **2026-12-21 · Evaluation order.** Make skipped rows safe before adding new exceptions. The existing AND/OR implementation provides masks, but a producer that claims it cannot throw can still run on the entire block.
+- **2026-12-21 · Evaluation order.** Make skipped rows safe before adding new exceptions. Reuse `canThrow()` propagation and the existing AND/OR masks. Add row selection for `multiIf`, `coalesce` and `elt`. Handle constant JSON path parsing inside the function. Keep dynamic IN on the current logical rewrite while checking its semantics.
 - **2026-12-21 · Compatibility.** Keep existing protocol fields and aggregate types. Treat a missing packet limit as unavailable. Preserve legacy behavior for missing request information and retain errors already determined by the statement flags. Never infer strictness from an internal session alone.
 - **2026-12-21 · Uncertain baselines.** Track TiDB discrepancies separately. For any unresolved case that would change the committed result, keep the controlling expression, its conversions and dependent aggregation at TiDB root until its semantics are verified. Confirm placement before relying on this fallback.
 
 ## Outcomes & Retrospective
 
-The current deliverable is a plan and a measured starting point. No implementation milestone has passed its real TiFlash checks. Record each fix's failing input, selected signature, before/after result, engine revisions and outstanding exceptions here. Keep changes to the original observation tables separate from new measurements.
+The four-column fixture reproduced all 144 strict write outcomes. The target predicate signatures also matched the wider fixture in all 72 captures. No implementation milestone has passed its real TiFlash checks. Record each fix's failing input, selected signature, before/after result, engine revisions and outstanding exceptions here. Keep changes to the original observation tables separate from new measurements.
 
 ## Context and Orientation
 
@@ -75,9 +78,11 @@ Test a missing mode, a present zero, S, T and A with each relevant flag combinat
 
 ### 2. Evaluate only the required rows
 
-A mask identifies which rows in a block need an expression. In `dbms/src/Interpreters/ExpressionActions.cpp` trace how a throwing subtree becomes lazy. In `dbms/src/Functions/IFunction.h` and `IFunction.cpp` distinguish `canThrow()`, eligibility for deferred evaluation and `executeWithMask`. Update `FunctionTiDBCast` in `FunctionsTiDBConversion.h` and every newly throwing producer in the same change as its new error path. If the decision cannot be made safely at planning time, mark the producer conservatively and measure the cost.
+A mask identifies which rows in a block need an expression. TiFlash already propagates `canThrow()` through expressions in `ExpressionActions::prepareShortCircuitActions` in `dbms/src/Interpreters/ExpressionActions.cpp`. The [existing interfaces](short-circuit.md#existing-support-and-scope) in `dbms/src/Functions/IFunction.h` and `IFunction.cpp` distinguish a function that consumes deferred arguments, a function safe to evaluate on a filtered block and a function that may throw.
 
-First exercise `and`, `or` and `two_value_and` in `FunctionsLogical.h`. Test a nullable first argument, an empty mask, all rows, mixed rows, reused expressions, shared eager consumers, constants and failed constant folding. A shared expression used by an unconditional output must still raise on a bad row required by that output.
+**Start with the functions that can raise errors.** `FunctionTiDBCast` in `FunctionsTiDBConversion.h` already allows filtered execution. It inherits `canThrow() == false` under a SELECT-only assumption. Use the policy from step 1 for its value errors. Update every newly throwing function in the same change as its error path. If the decision cannot be made safely at planning time, mark the function conservatively and measure the cost. Verify that `executeWithMask` skips the bad rows, including through a nonthrowing wrapper.
+
+**Run regression tests for the existing logical functions.** Exercise `and`, `or` and `two_value_and` in `FunctionsLogical.h`. Test a nullable first argument, an empty mask, all rows, mixed rows, reused expressions, shared eager consumers, constants and failed constant folding. A shared expression used by an unconditional output must still raise on a bad row required by that output.
 
 For `z=0` and `bad='abc'` compare these predicates under S. The first succeeds with no group, the second fails, the third and fourth retain the group.
 
@@ -88,7 +93,17 @@ For `z=0` and `bad='abc'` compare these predicates under S. The first succeeds w
 
 At the measured revisions, the first two became distinct ordered `Selection.conditions` entries. `DAGExpressionAnalyzer::buildFilterColumn` in `dbms/src/Flash/Coprocessor/DAGExpressionAnalyzer.cpp` combines them into `and` or `two_value_and`. The third retained `LogicalAnd` inside IF. Inspect the serialized order and scan filters. DRY RUN can print a different order. If the wrong rows reach a producer after a predicate moves to a scan, address that placement separately.
 
-Then extend `FunctionMultiIf` in `FunctionsConditional.h` for IF and CASE. Evaluate each condition on remaining rows, its result on matching rows, and ELSE on the remainder. NULL conditions fall through. Cover the IFNULL rewrite in `DAGExpressionAnalyzerHelper.cpp` and shrink the unresolved row set for `FunctionCoalesce` in `FunctionsNull.h`. Check ELT with mixed indexes and IN with dynamic candidates against TiDB before changing either. Reuse `gtest_short_circuit.cpp`. Pair each skipped error with the same error on a selected row, including a throwing CAST, ABS, malformed JSON and division. The short-circuit suites must pass both halves.
+**Extend argument selection in three places.** For each consumer, start with the incoming mask when nested. Use `isShortCircuit()` to let the planner defer eligible arguments after the first. Intersect each child mask with the active rows, skip empty masks and preserve the row order, type and nullability of the output. An equivalent rewrite must defer the arguments before they are materialized.
+
+1. [IF, CASE and IFNULL](short-circuit.md#branches-and-first-non-null-values) use `FunctionMultiIf` in `FunctionsConditional.h` and `FunctionsConditional.cpp`. Evaluate each condition on remaining rows, the result on true rows, and ELSE on the remainder. A NULL condition falls through. Guard any conversions to the result type inside the function. Exercise the implicit NULL ELSE and the IFNULL rewrite in `DAGExpressionAnalyzerHelper.cpp`. In `case1` even the next condition must be skipped.
+2. For `FunctionCoalesce` in `FunctionsNull.h` and `FunctionsNull.cpp`, keep only unresolved rows after each argument. Its internal `multiIf` call comes too late to protect an argument already evaluated. Test the all-NULL result and `condcomixed`, which must fail on the single row and retain both mixed groups.
+3. For [ELT](short-circuit.md#indexed-selection-with-elt), extend `FunctionElt` in `FunctionsString.cpp` or rewrite it to guarded branches. Evaluate the index once. Select option `i` only for active rows whose index is `i`. NULL and out-of-range indexes return NULL without reading an option. Require the one-row `elt` control to pass and `elty` to fail. Keep `condmixed` as a separate TiDB baseline decision.
+
+**Verify the IN rewrite.** For [IN and NOT IN](short-circuit.md#dynamic-in-candidates), test `buildInFunction` with a constant match, a dynamic match, a miss and NULL. Confirm that the existing set lookup and logical comparisons preserve the required evaluations after rewriting.
+
+**Defer constant JSON path parsing.** For [JSON_CONTAINS_PATH](short-circuit.md#json-path-parsing), change `doExecuteForTypeAndPathConst` in `FunctionsJson.h` to parse and cache each constant path only when an active row reaches it. Stop `one` at a hit and `all` at a miss. Require `jpone` and `jpall` to succeed and `jpmiss` to fail. The `jpexpr` discrepancy concerns evaluation of an argument before parsing.
+
+Add paired selected and skipped tests to `gtest_short_circuit.cpp` and the function suites below. Cover CAST, ABS, malformed JSON and division, nested guards, masks shared across branches and FAST-generated IF expressions. Verify both the successful values and a failure with the same invalid input selected. Treat [NULL operands](short-circuit.md#null-operands) according to each function's rules. A blanket skip after the first NULL would hide required comparison errors.
 
 ### 3. Align conversion semantics before aggregation
 
@@ -167,6 +182,7 @@ Run from the TiFlash repository root with submodules and the development toolcha
     tests=cmake-build-debug/dbms/gtests_dbms
     "$tests" --gtest_filter='DAGContextTest.*'
     "$tests" --gtest_filter='ShortCircuit.*:Logical.*:TwoValueAnd.*:TestIfNull.*:CoalesceTest.*'
+    "$tests" --gtest_filter='TestFunctionElt.*:TestJsonContainsPath.*'
     "$tests" --gtest_filter='TestTidbConversion.*:TestCastJsonAsString.*:Vector.*'
     "$tests" --gtest_filter='TestBinaryArithmeticFunctions.*:TestInetAtonNtoa.*'
     "$tests" --gtest_filter='TestDateOrDatetimeToSomething.*:TestDateTimeDayMonthYear.*:TestLastDay.*:TestTimestampDiff.*:Dateadd.*:Datesub.*'
@@ -235,7 +251,9 @@ Each attempt must fail, leave exactly `(1,1)` and retain the saved timestamp. On
 
 For every failure keep the input columns and types, definition mode, effective flags, packet limit, execution method, actual signature and location, reference outcome, rows and timestamps. Use the root INSERT with a cloned target for value comparisons. A COUNT-only predicate check can miss wrong values. Track successful root fallbacks separately from TiFlash function coverage.
 
-Resolve four TiDB baselines explicitly before using them to approve a TiFlash change. Under S with a stored `2024-01-00`, vectorized WEEKOFYEAR returned no group for the predicate `>0` and TO_DAYS and TO_SECONDS retained the group. With vectorization disabled all three failed with 1292. For invalid `INET_ATON('abc')` passed via a column, vectorized evaluation returned NULL, and non-vectorized evaluation failed with 1411 even in loose mode. Compare both `tidb_enable_vectorized_expression` settings. For `CAST('2x' AS DECIMAL(8,2))` both settings failed in strict writes, with different error codes. This already agrees on the phase-one contract.
+Replay the [short-circuit matrix](short-circuit.md#reproduce-the-root-writes) under both settings of `tidb_enable_vectorized_expression`. Use cases where the settings agree to verify selected and skipped errors. For disagreements in mixed ELT, dynamic IN, path argument expressions and NULL handling, record the chosen TiDB semantics and repeat with the same rows in one chunk and in separate chunks. Until resolved, apply the root fallback decision above to affected expressions. Confirm that the controlling expression and all throwing children stay together.
+
+Resolve four additional TiDB baselines from the initial audit before using them to approve a TiFlash change. Under S with a stored `2024-01-00`, vectorized WEEKOFYEAR returned no group for the predicate `>0` and TO_DAYS and TO_SECONDS retained the group. With vectorization disabled all three failed with 1292. For invalid `INET_ATON('abc')` passed via a column, vectorized evaluation returned NULL, and non-vectorized evaluation failed with 1411 even in loose mode. Compare both `tidb_enable_vectorized_expression` settings. For `CAST('2x' AS DECIMAL(8,2))` both settings failed in strict writes, with different error codes. This already agrees on the phase-one contract.
 
 Track `NullEQJson` separately. TiDB emitted it for a JSON null-safe comparison, while the corresponding mapping in `dbms/src/Flash/Coprocessor/DAGUtils.cpp` is commented out. Reproduce the unsupported-signature path independently of strictness. Do not broaden JSON pushdown to solve this issue.
 
@@ -247,10 +265,10 @@ If a new error or silent mismatch appears during rollout, pause affected refresh
 
 ## Artifacts and Notes
 
-Use the [original input and result tables](refresh.md), [engine compatibility controls](compatibility.md) and [function inventory](coverage.md) as the regression index. Add a new dated result set when the cluster checks run. Include selected and skipped inputs, packet boundaries, the actual request tree and results after retry.
+Use the [original input and result tables](refresh.md), [short-circuit cases](short-circuit.md), [engine compatibility controls](compatibility.md) and [function inventory](coverage.md) as the regression index. Add a new dated result set when the cluster checks run. Include selected and skipped inputs, packet boundaries, the actual request tree and results after retry.
 
 ## Interfaces and Dependencies
 
 Both [TiDB's tipb revision](https://github.com/pingcap/tipb/blob/50c2ce536d1acfea10fbb0c0e895f31f6719eb26/proto/select.proto#L143-L159) and [TiFlash's tipb revision](https://github.com/pingcap/tipb/blob/7c87d589c7b014e94383f5fc0a90e69b79399429/proto/select.proto#L143-L159) already define `optional uint64 sql_mode = 9` and `optional uint64 max_allowed_packet = 13` in `DAGRequest`. Keep the wire format and `ConstructDAGReq` signature unchanged. Use the C++ `has_sql_mode()` and `has_max_allowed_packet()` presence checks. The proposed TiFlash accessor `std::optional<UInt64> DAGContext::getMaxAllowedPacket() const` preserves that distinction. Use the existing `bool canThrow() const` interface when exposing error behavior to expression planning.
 
-Revision note · 2026-12-21. Added the receiver-first sequence, scoped sender change and real-cluster acceptance criteria after inspecting the master request path.
+Revision note · 2026-12-21. Added the receiver-first sequence, scoped sender change and real-cluster acceptance criteria after inspecting the master request path. Refined step 2 after the 36-predicate audit exposed mixed ELT evaluation and a separate constant JSON path parsing issue.
