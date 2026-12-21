@@ -1,0 +1,256 @@
+# Enforce strict expression evaluation during TiFlash MV refresh
+
+## Purpose / Big Picture
+
+A materialized view (MV) can silently lose a group when TiFlash turns an invalid predicate into NULL. It can also store a plausible sum after parsing only the numeric prefix of a string. After this change, `REFRESH MATERIALIZED VIEW ... FAST` and `... COMPLETE DELTA APPLY` must reject the same evaluated inputs as a TiDB root write under the view's definition SQL mode. A valid refresh must still succeed when the bad input is confined to an unused branch.
+
+The observable contract is the full set of MV rows and `mysql.tidb_mview_refresh_info.last_success_read_tso`. The latter is the timestamp through which the last successful refresh consumed changes. On failure both must stay unchanged. On a successful refresh with new source changes, compare every group and value with the reference result and check that the timestamp advances. Exact error text, error code translation and warning order are outside this phase. Keep existing warning behavior where possible.
+
+This is a living ExecPlan governed by [PLANS.md](../../../PLANS.md). Update the four sections below at each handoff. The [investigation](../2026-12-16-tiflash-strict-mode.md) describes earlier cluster measurements. This plan describes work on the newer master revisions.
+
+## Progress
+
+- [x] (2026-12-21 06:43Z) Compare TiDB root writes with controls, inspect both refresh plans and decode serialized TiFlash requests before dispatch.
+- [x] (2026-12-21 07:00Z) Rebase the investigation onto TiDB `9fcb9b887d` and separate the current baseline from the original cluster results.
+- [ ] 1. Define request-level error decisions and test missing fields in TiFlash.
+- [ ] 2. Restrict throwing expressions to required rows, including generated conditional expressions.
+- [ ] 3. Align explicit and implicit conversions, including the input of partial SUM.
+- [ ] 4. Fix arithmetic, temporal, network and size checks in independently testable batches.
+- [ ] 5. Populate the two existing request fields in TiDB and verify the wire boundary.
+- [ ] 6. Verify real refreshes, retry, compatibility and performance before rollout.
+
+## Surprises & Discoveries
+
+At [TiDB 9fcb9b887d](https://github.com/pingcap/tidb/commit/9fcb9b887d29b1cc808f66201ccfd45403253a4f), `RefreshMaterializedViewImplementStmt` already shares the INSERT statement setup. The historical prerequisite concerning PR #74796 is satisfied on this base. At [TiFlash f7a03174f7](https://github.com/pingcap/tiflash/commit/f7a03174f788f9dcd7e385c98cd6edb18eb0e398), `FunctionTiDBCast` still assumes that pushed value conversions only see SELECT policies. A real refresh request can reach a throwing CAST today.
+
+The December 21 audit ran 268 single-row probes with vectorized expressions on and off. With vectorization on, 124 failed only on strict writes, 31 failed on both strict and loose writes and 113 succeeded on both. Of the 124, 121 had corresponding accepted MV definitions. One of those predicates, a Boolean conversion of JSON, stayed at root. A probe can exercise more than one function. These counts describe the chosen input set.
+
+TiDB testkit marked the source, change log and view as replicated. Of 268 attempted definitions, 263 passed. Across 526 FAST and COMPLETE DELTA APPLY attempts, the first MPP dispatch of each was intercepted after serialization and before sending. MIN and MAX needed a mixed-engine retry for FAST index lookup. Across the requests, all 36 CAST signatures in the [inventory](coverage.md#cast-signatures) appeared on each refresh path. A compact trace follows.
+
+    DAGRequest count    1570
+    flags               2056 = IN_RESTRICTED_SQL (2048) + IN_INSERT_STMT (8)
+    sql_mode            absent
+    max_allowed_packet  absent
+
+The audit measured TiDB and the outgoing request. It did not execute TiFlash. Keep this evidence separate from the [90 original cases on a real cluster](refresh.md#results). A plan showing an engine name alone gives no proof that a particular expression ran there.
+
+## Decision Log
+
+- **2026-12-21 · MV scope.** Implement the receiver first using constructed requests. Send the extra fields only to TiFlash for MV maintenance with INSERT semantics in the first rollout. This narrows the earlier engine-wide proposal because the [compatibility experiment](compatibility.md) found 12 changed TiKV outcomes in 19 probes when SQL mode was sent globally. Keep ordinary DML eligibility and TiKV requests unchanged.
+- **2026-12-21 · Evaluation order.** Make skipped rows safe before adding new exceptions. The existing AND/OR implementation provides masks, but a producer that claims it cannot throw can still run on the entire block.
+- **2026-12-21 · Compatibility.** Keep existing protocol fields and aggregate types. Treat a missing packet limit as unavailable. Preserve legacy behavior for missing request information and retain errors already determined by the statement flags. Never infer strictness from an internal session alone.
+- **2026-12-21 · Uncertain baselines.** Track TiDB discrepancies separately. For any unresolved case that would change the committed result, keep the controlling expression, its conversions and dependent aggregation at TiDB root until its semantics are verified. Confirm placement before relying on this fallback.
+
+## Outcomes & Retrospective
+
+The current deliverable is a plan and a measured starting point. No implementation milestone has passed its real TiFlash checks. Record each fix's failing input, selected signature, before/after result, engine revisions and outstanding exceptions here. Keep changes to the original observation tables separate from new measurements.
+
+## Context and Orientation
+
+TiDB root is the SQL process evaluating an expression locally. TiFlash can execute pushed expressions in a coprocessor request (Cop) or a distributed parallel plan (MPP). Both carry a serialized `tipb.DAGRequest`. A signature identifies one typed implementation, such as `CastStringAsReal`. TiDB can insert it even if the SQL never mentions CAST.
+
+In TiDB, `pkg/ddl/materialized_view.go` saves `DefinitionSQLMode` and `InitMViewSession` restores it. `pkg/executor/select.go` sets INSERT semantics, `pkg/util/misc.go` resolves type flags and `pkg/sessionctx/stmtctx/stmtctx.go` encodes `PushDownFlags()`. The strict non-read-only guard in `pkg/planner/optimize.go` exempts MV maintenance. Keep that distinction. The final row conversion in `pkg/executor/internal/util/mview_cast.go` cannot recover a group already discarded by a pushed filter.
+
+FAST reads the change log and combines signed changes with the stored MV. COMPLETE DELTA APPLY recomputes the source groups and applies the differences. `pkg/planner/mview/mview.go` constructs additional IF, negation, count and extrema expressions for FAST. Look at the inputs of partial aggregates on each node as well as the final merge.
+
+Use S for `STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO`. L removes only `STRICT_TRANS_TABLES` from S. T enables only `STRICT_TRANS_TABLES`. A adds `ALLOW_INVALID_DATES` to S. Repeat key cases with `STRICT_ALL_TABLES` in place of `STRICT_TRANS_TABLES`, with empty mode, and as SELECT and INSERT IGNORE controls. For the latter two, test the effective policies even if the optimizer keeps the SQL at root. SUM definitions require strict mode. Use a plain root write for their loose controls.
+
+## Plan of Work
+
+### 1. Make error policy explicit in TiFlash
+
+Start with `dbms/src/Flash/Coprocessor/DAGContext.h` and `DAGContext.cpp` in TiFlash. Keep the 64-bit mode and the distinction between an absent field and an explicit zero. Add a request-local optional packet limit and initialize it in every constructor that accepts a request. Reuse `checkContextConstructors` in `dbms/src/Flash/Coprocessor/tests/gtest_dag_context.cpp` to test Cop, MPP, disaggregated and test contexts. Include adjacent requests with different settings to catch leaked state.
+
+Trace `handleTruncateError`, `handleOverflowError`, `handleDivisionByZero` and `handleInvalidTime` against TiDB `pkg/expression/errors.go`, `pkg/errctx/context.go` and `pkg/util/misc.go`. Separate deciding whether a row has an error from deciding whether that error aborts the statement. Expose a side-effect-free query for the latter so `canThrow()` and execution share the same decision. The query must never append a warning.
+
+| Event | Required behavior |
+| --- | --- |
+| Invalid conversion or out-of-range target | Honor `IGNORE_TRUNCATE` and `TRUNCATE_AS_WARNING`. In a strict write without a downgrade, raise the conversion error. |
+| Representable DECIMAL rounding | Preserve the rounded value even where TiDB emits a warning. |
+| Non-NULL division by zero | Fail under S. Under T, L, SELECT or IGNORE follow TiDB's resolved nonfatal policy. Distinguish a NULL operand from a zero divisor. |
+| Invalid temporal value | Check the applicable zero-date and calendar rules first. Avoid raising a second error after the statement policy downgraded one. |
+| Unconditional operator error | Keep errors such as signed BIGINT arithmetic overflow fatal even with empty SQL mode, provided the row actually needs the result. |
+
+Test a missing mode, a present zero, S, T and A with each relevant flag combination. Include bit 32 for `ALLOW_INVALID_DATES`. Run the context suite below. A SELECT with a strict mode must still pass the same nonfatal conversion control.
+
+### 2. Evaluate only the required rows
+
+A mask identifies which rows in a block need an expression. In `dbms/src/Interpreters/ExpressionActions.cpp` trace how a throwing subtree becomes lazy. In `dbms/src/Functions/IFunction.h` and `IFunction.cpp` distinguish `canThrow()`, eligibility for deferred evaluation and `executeWithMask`. Update `FunctionTiDBCast` in `FunctionsTiDBConversion.h` and every newly throwing producer in the same change as its new error path. If the decision cannot be made safely at planning time, mark the producer conservatively and measure the cost.
+
+First exercise `and`, `or` and `two_value_and` in `FunctionsLogical.h`. Test a nullable first argument, an empty mask, all rows, mixed rows, reused expressions, shared eager consumers, constants and failed constant folding. A shared expression used by an unconditional output must still raise on a bad row required by that output.
+
+For `z=0` and `bad='abc'` compare these predicates under S. The first succeeds with no group, the second fails, the third and fourth retain the group.
+
+    z <> 0 AND CAST(bad AS SIGNED) > 0
+    CAST(bad AS SIGNED) > 0 AND z <> 0
+    IF(z <> 0 AND CAST(bad AS SIGNED) > 0, 0, 1) > 0
+    z = 0 OR CAST(bad AS SIGNED) > 0
+
+At the measured revisions, the first two became distinct ordered `Selection.conditions` entries. `DAGExpressionAnalyzer::buildFilterColumn` in `dbms/src/Flash/Coprocessor/DAGExpressionAnalyzer.cpp` combines them into `and` or `two_value_and`. The third retained `LogicalAnd` inside IF. Inspect the serialized order and scan filters. DRY RUN can print a different order. If the wrong rows reach a producer after a predicate moves to a scan, address that placement separately.
+
+Then extend `FunctionMultiIf` in `FunctionsConditional.h` for IF and CASE. Evaluate each condition on remaining rows, its result on matching rows, and ELSE on the remainder. NULL conditions fall through. Cover the IFNULL rewrite in `DAGExpressionAnalyzerHelper.cpp` and shrink the unresolved row set for `FunctionCoalesce` in `FunctionsNull.h`. Check ELT with mixed indexes and IN with dynamic candidates against TiDB before changing either. Reuse `gtest_short_circuit.cpp`. Pair each skipped error with the same error on a selected row, including a throwing CAST, ABS, malformed JSON and division. The short-circuit suites must pass both halves.
+
+### 3. Align conversion semantics before aggregation
+
+Use TiDB `pkg/expression/builtin_cast.go` and `builtin_cast_vec.go`, `pkg/types/convert.go` and `pkg/types/datum.go` as references. `newBaseBuiltinFuncWithTp` in `pkg/expression/builtin.go` and `WrapCastForAggArgs` in `pkg/expression/aggregation/base_func.go` explain conversions introduced by type inference. Inspect the serialized children of comparisons, truth tests, filters and partial aggregates.
+
+Start with these 21 signatures. Each row describes an exact `Cast<source>As<target>` family. Use `dbms/src/Functions/FunctionsTiDBConversion.h` for the ordinary conversion templates. The JSON and vector string paths have separate implementations in `FunctionsJson.h` and `FunctionsVector.h`.
+
+| Target | Sources | First tests and expected behavior under S |
+| --- | --- | --- |
+| Int | String, Decimal, Real | Reject an empty string, `2x`, `1.25` and `1e2` as integer text. Check rounded out-of-range Decimal and Real, signed boundaries and negative-to-unsigned exceptions. |
+| Real | String | Reject `2x` and `2e+`. Preserve valid exponent syntax and the successful empty-string DOUBLE control. Check how much text the floating parser consumed. |
+| Decimal | String, Real, Decimal, Int, Time | Reject malformed text and integer overflow after rounding. For Real, Decimal and String input `1.25`, `DECIMAL(4,1)` succeeds and `DECIMAL(1,1)` overflows. |
+| String | String, Int, Real, Decimal, Time, Json, VectorFloat32 | Compare `CHAR(1)` truncation, multibyte length, trailing spaces and binary padding. Use a vector such as `[1,2]` to expose missing width checks. |
+| Time | String, Int, Real, Decimal, Time | Separate bad syntax, invalid calendar dates, all-zero dates and partial zeros. Test stored `2024-01-00` converted to DATETIME under S and A. |
+
+For each family include a valid value, NULL, a constant and a column, direct evaluation and a guarded form, and an L control. Compare the actual value after successful clipping or rounding. Preserve target precision, scale, signedness and nullability. Run the conversion suites below, then replay all 36 candidate signatures. Treat the remaining 15 as controls, including invalid JSON and mismatched vector dimensions which can fail independently of strictness.
+
+Validate the input to `SUM(txt)` separately. With `txt='2x'`, root fails under S. These are simplified shapes decoded from the two requests, with the condition and columns labelled for readability.
+
+    FAST   CastStringAsReal(IfString(added, txt,
+               CastRealAsString(UnaryMinusReal(CastStringAsReal(txt)))))
+    DELTA  CastStringAsReal(txt)
+
+Both must fail before a partial sum can absorb the value. Try valid text as well, then insert, update and delete. For signed BIGINT the FAST shape is `CastIntAsDecimal(IfInt(added, x, UnaryMinusInt(x)))`. An insert of the minimum BIGINT must skip the negation. A deletion really needs it and may overflow. Preserve the [documented FAST boundary](../2026-12-16-tiflash-strict-mode.md#fast-sum-at-the-lower-bigint-bound) and aggregate result type. Test an isolated delete after a successful baseline refresh.
+
+### 4. Fix operators in small batches
+
+There are 22 directly sensitive scalar names in the current MV scope, counting aliases. The inventory also includes DAYNAME and GROUP_CONCAT, which this revision rejects in MV definitions. Keep each batch small enough to test separately. Run the matching function suite and the step 2 guards after each change.
+
+**4a. Division, remainder and range errors.** Trace `DivideReal` and `DivideDecimal` to `tidbDivide` in `dbms/src/Functions/divide.cpp`, and the modulo signatures to `modulo.cpp`. Cover integer signedness combinations for remainder, real and decimal operands, constant divisors, constant NULL and mixed nullable columns. Call the policy only for a zero divisor on a selected row with two non-NULL operands. Under S, `v/z` and `v%z` with `v=150,z=0` fail, while `NULL/z` succeeds and returns NULL. Under T both zero-divisor expressions return NULL. The SQL integer `DIV` operator is outside this TiFlash entry.
+
+In a separate change, test `plus.h`, `minus.h`, `multiply.h`, `negate.cpp`, `abs.cpp` and `FunctionsMath.h` for signed and unsigned overflow, non-finite DOUBLE results, EXP and POW. Keep `intloose` failing with empty SQL mode. Test `NO_UNSIGNED_SUBTRACTION` independently. Keep valid NULL results for negative SQRT and nonpositive LOG. Use the selected and skipped variants of `ifplus` to detect a missing overflow check even if the guarded query succeeds.
+
+**4b. Dates.** Follow `FunctionsConversion.h`, `FunctionsDateTime.h` and the date arithmetic rewrites in `DAGExpressionAnalyzerHelper.cpp`. Cover DATE, MONTHNAME, DATEDIFF, TIMESTAMPDIFF, DATE_FORMAT, DAYOFWEEK, DAYOFYEAR, LAST_DAY, STR_TO_DATE, DATE_ADD/ADDDATE and DATE_SUB/SUBDATE. Start with stored date columns, then repeat with text and numeric inputs to isolate CAST failures. Vary NO_ZERO_DATE and NO_ZERO_IN_DATE independently. Check month zero versus day zero in LAST_DAY, failed parsing in STR_TO_DATE and adding one day to `9999-12-31`. The `allowdate` case with `2024-02-31` under A must retain its group. An empty result with a successful status still fails this check.
+
+**4c. Network addresses.** In `FunctionsCoding.h` change the path where both IPv6 and IPv4 parsing fail for INET6_ATON. Use the TiDB error policy from `pkg/expression/builtin_miscellaneous.go` and its vectorized counterpart. With `bad='abc'`, `INET6_ATON(bad) IS NOT NULL` fails under S and yields no group under L. Test valid IPv4, IPv6, SQL NULL and an unselected invalid address. Keep INET_ATON separate pending the baseline decision below.
+
+**4d. Result size.** In `FunctionsString.cpp` check CONCAT, CONCAT_WS, REPEAT, SPACE, LPAD and RPAD before allocating or growing a result. In the conversion code cover `CAST AS BINARY(N)` padding from String, Int, Real, Decimal and Time. Mirror TiDB `pkg/expression/builtin_string.go` and `padZeroForBinaryType`, including the conservative character-width calculation for UTF-8 padding. JSON and vector inputs did not show the same padding error. Keep those controls distinct.
+
+With a synthetic limit of 8192 bytes, `REPEAT('2x',4096)` and `BINARY(8192)` fit. `REPEAT('2xx',2731)` and `BINARY(8193)` exceed it. Use column arguments to prevent folding. Expect a strict failure or the corresponding loose NULL. Cover zero lengths, empty strings, separators, NULL arguments, multibyte pads and lengths large enough to overflow a naive multiplication. Check sizes with bounded arithmetic before allocation. A missing field must never mean a zero-byte limit.
+
+### 5. Send the effective TiDB settings to TiFlash
+
+After receiver tests pass, change `ConstructDAGReq` in `pkg/executor/internal/builder/builder_utils.go`. Use the execution session already supplying the flags and time zone. Keep the existing `sc.PushDownFlags()` call and add the following assignment immediately after it.
+
+    vars := ctx.GetSessionVars()
+    if storeType == kv.TiFlash && vars.InMViewMaintenance && sc.InInsertStmt {
+        mode := uint64(vars.SQLMode)
+        limit := vars.MaxAllowedPacket
+        dagReq.SqlMode = &mode
+        dagReq.MaxAllowedPacket = &limit
+    }
+
+Use the MV definition's restored SQL mode and the active evaluation session's packet limit. The latter is read by `GetMaxAllowedPacket` in `pkg/expression/sessionexpr/sessionctx.go`. Verify that the expressions were built with this same limit. Do not assume that a setting on the caller, a global change or the definition's SQL mode persists a packet size. Test with an explicit zero SQL mode and a nondefault packet size.
+
+Use `buildMockDAGRequest` in `pkg/executor/table_readers_required_rows_test.go` as a starting point for a new `TestMViewTiFlashDAGRequest` in package `pkg/executor`. Construct valid plans for each store. Check optional pointer presence after marshal and unmarshal, values, flags, time zone and division precision. Test the TiFlash write case, ordinary SELECT, a non-MV statement, a maintenance read and a TiKV request. Check that a pooled session restores prior state. A getter returning zero cannot distinguish explicit zero from absence.
+
+Verify the table reader in `pkg/executor/builder.go` and every serialized fragment in `pkg/executor/internal/mpp/local_mpp_coordinator.go`. Extend `TestMaterializedViewRefreshCastValues` in `pkg/executor/test/materializedview/materialized_view_refresh_test.go` with opposite caller and definition modes. Exercise both refresh paths. The TiDB tests below must fail on the missing-field assertions before the change and pass afterward. Preserve every previously absent TiKV field, including those in the compatibility probes.
+
+### 6. Validate on real TiFlash and roll out
+
+Start on an isolated cluster built from the two candidate revisions. Use the smoke test below followed by both [fixture tables](refresh.md#inputs). Recreate the views before each independent run so a successful method cannot consume the next method's log. Compare rows, timestamp, expected errors, retry and expression placement. Run FAST and COMPLETE DELTA APPLY with multiple groups split across TiFlash nodes. Include changed rows with a zero count, repeated extrema and removal of the last minimum or maximum. An index lookup during FAST MIN/MAX can require a mixed plan. Check where each expression ran.
+
+Repeat the [23 compatibility probes](compatibility.md#reproduction) for ordinary reads and writes. Exercise TiFlash Cop with `tidb_allow_tiflash_cop=ON` and `tidb_allow_mpp=OFF` where a Cop plan is available. Compare MPP with `tidb_enforce_mpp=ON`. Report a route that stayed at root as uncovered. Run separate regressions for COMPLETE IN PLACE and COMPLETE OUT OF PLACE since another maintenance INSERT can satisfy the sender condition. Keep broader strict DML pushdown and TiKV fixes out of these changes.
+
+Test old/old, old/new, new/old and new/new TiDB/TiFlash pairs. The first pair is the historical control. Deploy the receiver before the sender. During a mixed rollout, keep affected refreshes off unverified workers or pause them. A sender cannot infer receiver support from an existing protobuf tag. Compare refresh time, rows and bytes transferred, and peak memory on clean data and on selective guards with sparse and dense masks. Record regressions and the plan change responsible before broadening scope.
+
+## Concrete Steps
+
+### TiFlash checks for steps 1 through 4
+
+Run from the TiFlash repository root with submodules and the development toolchain available. Configure once, then rebuild `unit-tests` after each edit. Reproduce each new failing case on its parent revision before applying the fix. Keep tests in the existing suites where possible. Check the test counts, especially after renaming a suite.
+
+    cmake --preset dev
+    cmake --build --preset unit-tests
+    tests=cmake-build-debug/dbms/gtests_dbms
+    "$tests" --gtest_filter='DAGContextTest.*'
+    "$tests" --gtest_filter='ShortCircuit.*:Logical.*:TwoValueAnd.*:TestIfNull.*:CoalesceTest.*'
+    "$tests" --gtest_filter='TestTidbConversion.*:TestCastJsonAsString.*:Vector.*'
+    "$tests" --gtest_filter='TestBinaryArithmeticFunctions.*:TestInetAtonNtoa.*'
+    "$tests" --gtest_filter='TestDateOrDatetimeToSomething.*:TestDateTimeDayMonthYear.*:TestLastDay.*:TestTimestampDiff.*:Dateadd.*:Datesub.*'
+    "$tests" --gtest_filter='StringTidbConcat.*:StringRepeatTest.*:StringSpace.*:StringPad.*'
+
+### TiDB checks for step 5
+
+Run from the TiDB root after adding the proposed request test. Adding a top-level test triggers Bazel metadata regeneration in this repository. The package test wrapper enables failpoints and cleans up afterward. Confirm the named tests actually run, including the source truncation and target conversion subtests.
+
+    make bazel_prepare
+    ./tools/check/failpoint-go-test.sh pkg/executor -run '^TestMViewTiFlashDAGRequest$' -count=1 -v
+    ./tools/check/failpoint-go-test.sh pkg/executor/test/materializedview -run '^TestMaterializedViewRefresh(CastValues|SessionVars|FastDryRun)$' -count=1 -v
+    make lint
+
+### Cluster smoke test for step 6
+
+Use a fresh, disposable schema in a SQL client. Run statements individually. Start with a valid group so a failed refresh also tests preservation of existing rows.
+
+    SET tidb_mview_enable = ON;
+    SET sql_mode = 'STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO';
+    CREATE TABLE src (g INT NOT NULL, v VARCHAR(8) NOT NULL);
+    CREATE MATERIALIZED VIEW LOG ON src(g,v);
+    INSERT INTO src VALUES (1,'1');
+    CREATE MATERIALIZED VIEW mv_cast (g,c) REFRESH FAST AS
+      SELECT g,COUNT(*) FROM src WHERE CAST(v AS SIGNED)>0 GROUP BY g;
+    ALTER TABLE src SET TIFLASH REPLICA 1;
+    ALTER TABLE `$mlog$src` SET TIFLASH REPLICA 1;
+    ALTER TABLE mv_cast SET TIFLASH REPLICA 1;
+    SELECT table_name, available FROM information_schema.tiflash_replica
+      WHERE table_schema = DATABASE() AND table_name IN ('src','$mlog$src','mv_cast');
+
+Wait for all three replicas to report `AVAILABLE=1`. Insert one invalid row. Compare with a root INSERT under the definition mode. Only the scan and LIMIT should be pushed into TiKV. The root INSERT must fail with 1292.
+
+    INSERT INTO src VALUES (2,'2x');
+    SET tidb_isolation_read_engines = 'tikv,tidb';
+    CREATE TEMPORARY TABLE expected LIKE mv_cast;
+    EXPLAIN FORMAT='brief' INSERT INTO expected
+      SELECT g,COUNT(*) FROM (SELECT * FROM src LIMIT 1000) t
+      WHERE CAST(v AS SIGNED)>0 GROUP BY g;
+    INSERT INTO expected
+      SELECT g,COUNT(*) FROM (SELECT * FROM src LIMIT 1000) t
+      WHERE CAST(v AS SIGNED)>0 GROUP BY g;
+
+Use a fresh refresh session in the same schema with the opposite caller mode. Save the output of the last two SELECTs. Repeat both SELECTs after each attempt.
+
+    SET tidb_mview_enable = ON;
+    SET sql_mode = '';
+    SET tidb_enforce_mpp = ON;
+    SET tidb_mview_maintain_isolation_read_engines = 'tiflash,tidb';
+    SELECT * FROM mv_cast ORDER BY g;
+    SELECT last_success_read_tso FROM mysql.tidb_mview_refresh_info
+      WHERE mview_id = (SELECT tidb_table_id FROM information_schema.tables
+                        WHERE table_schema = DATABASE() AND table_name = 'mv_cast');
+
+Run one pair per fresh fixture. Inspect DRY RUN for the cast in a TiFlash selection. Verify `CastStringAsInt` on the wire before attributing success or failure to TiFlash. Retry the failing command without changing input.
+
+    REFRESH MATERIALIZED VIEW mv_cast FAST DRY RUN;
+    REFRESH MATERIALIZED VIEW mv_cast FAST;
+
+    REFRESH MATERIALIZED VIEW mv_cast COMPLETE DELTA APPLY DRY RUN;
+    REFRESH MATERIALIZED VIEW mv_cast COMPLETE DELTA APPLY;
+
+Each attempt must fail, leave exactly `(1,1)` and retain the saved timestamp. On a fresh fixture change only the predicate to `IF(g=2,1,CAST(v AS SIGNED))>0`. Both paths must now succeed with `(1,1),(2,1)` and a later timestamp. Also recreate the original view under L and refresh under S to check the reverse override. It must succeed and retain both groups.
+
+## Validation and Acceptance
+
+For every failure keep the input columns and types, definition mode, effective flags, packet limit, execution method, actual signature and location, reference outcome, rows and timestamps. Use the root INSERT with a cloned target for value comparisons. A COUNT-only predicate check can miss wrong values. Track successful root fallbacks separately from TiFlash function coverage.
+
+Resolve four TiDB baselines explicitly before using them to approve a TiFlash change. Under S with a stored `2024-01-00`, vectorized WEEKOFYEAR returned no group for the predicate `>0` and TO_DAYS and TO_SECONDS retained the group. With vectorization disabled all three failed with 1292. For invalid `INET_ATON('abc')` passed via a column, vectorized evaluation returned NULL, and non-vectorized evaluation failed with 1411 even in loose mode. Compare both `tidb_enable_vectorized_expression` settings. For `CAST('2x' AS DECIMAL(8,2))` both settings failed in strict writes, with different error codes. This already agrees on the phase-one contract.
+
+Track `NullEQJson` separately. TiDB emitted it for a JSON null-safe comparison, while the corresponding mapping in `dbms/src/Flash/Coprocessor/DAGUtils.cpp` is commented out. Reproduce the unsupported-signature path independently of strictness. Do not broaden JSON pushdown to solve this issue.
+
+## Idempotence and Recovery
+
+Use one new schema per fixture and method. Capture the state before retrying an error. Correcting the base row can still leave the old bad value in the log, so a successful recovery may need COMPLETE DELTA APPLY after correction. Verify the recomputed contents and timestamp, then apply a new valid change and confirm FAST resumes without duplicate counts. Never edit the watermark manually.
+
+If a new error or silent mismatch appears during rollout, pause affected refreshes, stop sending the new fields by reverting the TiDB change first, and repeat the old-request controls before rolling back TiFlash. Treat earlier successful refreshes that may have lost errors as suspect. Compare them against a verified root recomputation and rebuild affected views through a verified path before resuming.
+
+## Artifacts and Notes
+
+Use the [original input and result tables](refresh.md), [engine compatibility controls](compatibility.md) and [function inventory](coverage.md) as the regression index. Add a new dated result set when the cluster checks run. Include selected and skipped inputs, packet boundaries, the actual request tree and results after retry.
+
+## Interfaces and Dependencies
+
+Both [TiDB's tipb revision](https://github.com/pingcap/tipb/blob/50c2ce536d1acfea10fbb0c0e895f31f6719eb26/proto/select.proto#L143-L159) and [TiFlash's tipb revision](https://github.com/pingcap/tipb/blob/7c87d589c7b014e94383f5fc0a90e69b79399429/proto/select.proto#L143-L159) already define `optional uint64 sql_mode = 9` and `optional uint64 max_allowed_packet = 13` in `DAGRequest`. Keep the wire format and `ConstructDAGReq` signature unchanged. Use the C++ `has_sql_mode()` and `has_max_allowed_packet()` presence checks. The proposed TiFlash accessor `std::optional<UInt64> DAGContext::getMaxAllowedPacket() const` preserves that distinction. Use the existing `bool canThrow() const` interface when exposing error behavior to expression planning.
+
+Revision note · 2026-12-21. Added the receiver-first sequence, scoped sender change and real-cluster acceptance criteria after inspecting the master request path.
