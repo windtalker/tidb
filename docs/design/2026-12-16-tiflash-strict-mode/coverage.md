@@ -2,7 +2,7 @@
 
 [Back to the investigation](../2026-12-16-tiflash-strict-mode.md)
 
-For the current implementation order and the 21 CAST signatures with strict-write differences, see the [conversion plan](implementation.md#3-align-conversion-semantics-before-aggregation). The [short-circuit audit](short-circuit.md) maps conditional functions to TiFlash implementations and covers dynamic IN candidates, JSON paths and NULL operands. The tables below preserve the original experiment's coverage.
+For the current implementation order and the 21 CAST signatures with strict-write differences, see the [conversion plan](implementation.md#2-align-conversion-semantics-before-aggregation). The [short-circuit audit](short-circuit.md) maps conditional functions to TiFlash implementations and covers dynamic IN candidates, JSON paths and NULL operands. The tables below preserve the original experiment's coverage.
 
 These are static candidates at the measured TiDB revision. The [scalar dispatch](https://github.com/pingcap/tidb/blob/02af11a6e8e2af00da02f4b027ca3bdd9986ad07/pkg/expression/infer_pushdown.go#L292) and [aggregate dispatch](https://github.com/pingcap/tidb/blob/02af11a6e8e2af00da02f4b027ca3bdd9986ad07/pkg/expression/aggregation/aggregation.go#L319) include 148 scalar and 11 aggregate AST names, including aliases and internal functions. The measured MV definition supports COUNT, SUM, MIN and MAX, with SUM taking a column. Signatures, types, engine versions and the pushdown blacklist further constrain actual plans.
 

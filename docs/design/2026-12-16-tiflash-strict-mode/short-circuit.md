@@ -1,6 +1,6 @@
 # Short-circuit evaluation during TiFlash MV refresh
 
-[Investigation](../2026-12-16-tiflash-strict-mode.md) · [Implementation step 2](implementation.md#2-evaluate-only-the-required-rows) · [Request signatures](#request-signatures)
+[Investigation](../2026-12-16-tiflash-strict-mode.md) · [Implementation step 4](implementation.md#4-evaluate-only-the-required-rows) · [Request signatures](#request-signatures)
 
 **Three kinds of argument selection need attention in TiFlash.** `multiIf` chooses the first matching branch, `coalesce` takes the first non-NULL value and `elt` selects an option by index. Each must be able to skip a throwing expression on rows that do not need it. The same strict write must still fail if even one selected row needs the invalid value.
 
