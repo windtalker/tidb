@@ -13,8 +13,10 @@ This is a living ExecPlan governed by [PLANS.md](../../../PLANS.md). Update the 
 - [x] (2026-12-21 06:43Z) Compare TiDB root writes with controls, inspect both refresh plans and decode serialized TiFlash requests before dispatch.
 - [x] (2026-12-21 07:00Z) Rebase the investigation onto TiDB `9fcb9b887d` and separate the current baseline from the original cluster results.
 - [x] (2026-12-21 07:21Z) Reproduce the [36 short-circuit predicates](short-circuit.md) on a four-column fixture and verify their signatures on both refresh paths.
-- [ ] 1. Define request-level error decisions and test missing fields in TiFlash.
-- [ ] 2. Align explicit and implicit conversions, including the input of partial SUM.
+- [x] (2026-12-22 10:32Z) 1. Preserve request settings and share expression error policy in TiFlash [#11463](https://github.com/pingcap/tiflash/pull/11463).
+- [ ] 2a. Align numeric CASTs, including the input of partial SUM, and shared CAST behavior in [TiFlash #11477](https://github.com/pingcap/tiflash/pull/11477).
+- [ ] 2b. Align temporal CASTs, `MyTime` parsing and the related `DATE()` zero-date and warning behavior.
+- [ ] 2c. Apply target field metadata to string, JSON and vector conversions.
 - [ ] 3. Fix arithmetic, temporal, network and size checks in independently testable batches.
 - [ ] 4. Reuse the existing masks for `multiIf`, `coalesce` and `elt`, check the IN rewrite and fix constant JSON path parsing.
 - [ ] 5. Populate the two existing request fields in TiDB and verify the wire boundary.
@@ -39,16 +41,23 @@ The audit measured TiDB and the outgoing request. It did not execute TiFlash. Ke
 
 In a separate [short-circuit audit](short-circuit.md), 19 of 36 predicates differed between TiDB vectorized and scalar writes on at least one input. For example, two rows can select different ELT options. Vectorized execution can evaluate the first option on both rows and fail on the row that selected the second. Both refresh methods carried the same [target expression tree](short-circuit.md#request-signatures) for every predicate.
 
+The FAST plan for `SUM(txt)` includes both `CastStringAsReal` and `CastRealAsString` in the [same expression](#2-align-conversion-semantics-before-aggregation). Test the numeric input directly in step 2a and replay the whole expression once both conversions are available.
+
 ## Decision Log
 
 - **2026-12-21 · MV scope.** Implement the receiver first using constructed requests. Send the extra fields only to TiFlash for MV maintenance with INSERT semantics in the first rollout. This narrows the earlier engine-wide proposal because the [compatibility experiment](compatibility.md) found 12 changed TiKV outcomes in 19 probes when SQL mode was sent globally. Keep ordinary DML eligibility and TiKV requests unchanged.
 - **2026-12-21 · Release scope.** All six steps target one release. There are no intermediate releases. Test conversions and operators directly in steps 2 and 3, keeping `canThrow()` accurate as each function changes. Use those inputs for short-circuit and old-request regression tests in step 4. Test mixed-version upgrades with the complete implementation in step 6.
 - **2026-12-21 · Compatibility.** Keep existing protocol fields and aggregate types. Treat a missing packet limit as unavailable. Preserve legacy behavior for missing request information and retain errors already determined by the statement flags. Never infer strictness from an internal session alone.
 - **2026-12-21 · Uncertain baselines.** Track TiDB discrepancies separately. For any unresolved case that would change the committed result, keep the controlling expression, its conversions and dependent aggregation at TiDB root until its semantics are verified. Confirm placement before relying on this fallback.
+- **2026-12-30 · CAST reviews.** Split step 2 by target type. Both follow-ups reuse the shared CAST policy from 2a and can be reviewed independently. Keep the related `DATE()` zero-date checks from 3b with temporal CASTs so both paths apply the same rules. Step 4 still covers short-circuit evaluation across operators.
 
 ## Outcomes & Retrospective
 
-The four-column fixture reproduced all 144 strict write outcomes. The target predicate signatures also matched the wider fixture in all 72 captures. No implementation milestone has passed its real TiFlash checks. Record each fix's failing input, selected signature, before/after result, engine revisions and outstanding exceptions here. Keep changes to the original observation tables separate from new measurements.
+The four-column fixture reproduced all 144 strict write outcomes. The target predicate signatures also matched the wider fixture in all 72 captures. Step 1 landed in [TiFlash 51548b3f0a](https://github.com/pingcap/tiflash/commit/51548b3f0ab1189ff791200ebd3fbca993056b22). The TiDB sender change and real-cluster refresh checks remain open. Record each fix's failing input, selected signature, before/after result, engine revisions and outstanding exceptions here. Keep changes to the original observation tables separate from new measurements.
+
+On December 30, targeted TiFlash builds passed 119 tests on the [numeric branch](https://github.com/windtalker/tiflash/commit/84ce1471aba243917a4aaf71569ed9bbd4d4c20a), 131 with the [temporal changes](https://github.com/windtalker/tiflash/commit/08b9e1f933c84a8e9266b2dfd723f55c18fe1262) and 124 with the [string and vector changes](https://github.com/windtalker/tiflash/commit/54a04aa347682b5d725cba1327778ddf608dd296). A local merge of both follow-ups passed 136 tests. These are function and expression tests. Real FAST and COMPLETE DELTA APPLY refreshes remain open.
+
+Direct TiDB writes at [edfca069d099](https://github.com/pingcap/tidb/commit/edfca069d099534fdbc03c8dd6215d2a41fd5d28) and TiFlash `CastStringAsReal` agreed on the malformed input to partial SUM. With `STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_BY_ZERO`, converting the VARCHAR value `'2x'` failed. Removing `STRICT_TRANS_TABLES` returned 2 with one warning. Both policies returned 2 for `'2e'` without a warning. The [numeric note](https://github.com/windtalker/tiflash/blob/84ce1471aba243917a4aaf71569ed9bbd4d4c20a/docs/note/tidb_cast_strict_mode.md) records a decimal scale difference. The [temporal note](https://github.com/windtalker/tiflash/blob/08b9e1f933c84a8e9266b2dfd723f55c18fe1262/docs/note/tidb_temporal_cast_strict_mode.md) covers the stored year overflow and warning code differences.
 
 ## Context and Orientation
 
@@ -64,9 +73,9 @@ Use S for `STRICT_TRANS_TABLES,NO_ZERO_DATE,NO_ZERO_IN_DATE,ERROR_FOR_DIVISION_B
 
 ### 1. Make error policy explicit in TiFlash
 
-Start with `dbms/src/Flash/Coprocessor/DAGContext.h` and `DAGContext.cpp` in TiFlash. Keep the 64-bit mode and the distinction between an absent field and an explicit zero. Add a request-local optional packet limit and initialize it in every constructor that accepts a request. Reuse `checkContextConstructors` in `dbms/src/Flash/Coprocessor/tests/gtest_dag_context.cpp` to test Cop, MPP, disaggregated and test contexts. Include adjacent requests with different settings to catch leaked state.
+TiFlash #11463 added `DAGContext::initSQLSettings()` in `dbms/src/Flash/Coprocessor/DAGContext.cpp`. Cop, MPP, disaggregated and test contexts preserve the difference between absence and explicit zero for the 64-bit SQL mode and packet limit. Remote reads and disaggregated scans use `fillSQLSettings()` to forward flags and both optional fields. For regression tests use `checkContextConstructors` in `dbms/src/Flash/Coprocessor/tests/gtest_dag_context.cpp`.
 
-Trace `handleTruncateError`, `handleOverflowError`, `handleDivisionByZero` and `handleInvalidTime` against TiDB `pkg/expression/errors.go`, `pkg/errctx/context.go` and `pkg/util/misc.go`. Separate deciding whether a row has an error from deciding whether that error aborts the statement. Expose a side-effect-free query for the latter so `canThrow()` and execution share the same decision. The query must never append a warning.
+`DAGContext::canThrowOnTruncate()` and `canThrowOnDivisionByZero()` expose the execution policy to `canThrow()` without appending warnings. Conversion overflow and recoverable invalid times follow the truncation policy. Each operator still needs to detect errors on the rows it evaluates. Compare with TiDB `pkg/expression/errors.go`, `pkg/errctx/context.go` and `pkg/util/misc.go`.
 
 | Event | Required behavior |
 | --- | --- |
@@ -80,13 +89,21 @@ Test a missing mode, a present zero, S, T and A with each relevant flag combinat
 
 ### 2. Align conversion semantics before aggregation
 
-Start with direct CASTs on constructed requests. `FunctionTiDBCast` in `FunctionsTiDBConversion.h` already allows filtered execution but inherits `canThrow() == false` under a SELECT-only assumption. Use the policy from step 1 to declare when a value error can throw. Apply the same rule to each operator changed in step 3. If the decision cannot be made safely at planning time, mark the function conservatively and measure the cost.
+Use three TiFlash PRs for this step. Review 2b and 2c separately against the same 2a branch. Either can land first after 2a.
 
-For steps 2 and 3, use constructed requests with explicit settings to check each function's result or error on rows that require it. If an unused branch raises an error during development, save the input for step 4 and continue with the remaining functions.
+| Review | Branch in `windtalker/tiflash` | Scope |
+| --- | --- | --- |
+| 2a · PR 1 [#11477](https://github.com/pingcap/tiflash/pull/11477) | [`feat/mv-refresh-strict-cast`](https://github.com/windtalker/tiflash/tree/feat/mv-refresh-strict-cast) | Numeric targets (Int, Real, Decimal), implicit conversions feeding partial SUM, shared CAST error handling, UNION, NULL and CAST short-circuit behavior. |
+| 2b · [PR 2 diff](https://github.com/windtalker/tiflash/compare/84ce1471aba243917a4aaf71569ed9bbd4d4c20a...08b9e1f933c84a8e9266b2dfd723f55c18fe1262) | [`feat/mv-refresh-strict-temporal-cast`](https://github.com/windtalker/tiflash/tree/feat/mv-refresh-strict-temporal-cast) | Temporal targets, `dbms/src/Common/MyTime.cpp` parsing, rounding and time zone conversion, and the related `DATE()` zero-date and warning handling from step 3b. |
+| 2c · [PR 3 diff](https://github.com/windtalker/tiflash/compare/84ce1471aba243917a4aaf71569ed9bbd4d4c20a...54a04aa347682b5d725cba1327778ddf608dd296) | [`feat/mv-refresh-strict-string-cast`](https://github.com/windtalker/tiflash/tree/feat/mv-refresh-strict-string-cast) | String output from all sources, including JSON and vectors. Preserve field metadata and check string lengths, binary padding against `max_allowed_packet` and vector dimensions. |
+
+In 2a, use the policy from step 1 in both `FunctionTiDBCast::canThrow()` and execution. Compare conversion of a negative value to an unsigned target inside and outside UNION. Test a nullable column with an invalid value under a NULL mask. A skipped row must produce no warning or error, and the same invalid value on a required row must follow the statement flags. Repeat these checks for the new paths in 2b and 2c. Step 4 covers the consumers that decide which rows reach CAST.
+
+For steps 2 and 3, use constructed requests with explicit settings to check each function's result or error on required rows. Keep `canThrow()` accurate as each operator changes. If the decision cannot be made safely at planning time, mark the function conservatively and measure the cost.
 
 Use TiDB `pkg/expression/builtin_cast.go` and `builtin_cast_vec.go`, `pkg/types/convert.go` and `pkg/types/datum.go` as references. `newBaseBuiltinFuncWithTp` in `pkg/expression/builtin.go` and `WrapCastForAggArgs` in `pkg/expression/aggregation/base_func.go` explain conversions introduced by type inference. Inspect the serialized children of comparisons, truth tests, filters and partial aggregates.
 
-Start with these 21 signatures. Each row describes an exact `Cast<source>As<target>` family. Use `dbms/src/Functions/FunctionsTiDBConversion.h` for the ordinary conversion templates. The JSON and vector string paths have separate implementations in `FunctionsJson.h` and `FunctionsVector.h`.
+The audit found strict-write differences in these 21 signatures. Each row describes an exact `Cast<source>As<target>` family. Use `dbms/src/Functions/FunctionsTiDBConversion.h` for the ordinary conversion templates. The JSON and vector string paths have separate implementations in `FunctionsJson.h` and `FunctionsVector.h`.
 
 | Target | Sources | First tests and expected behavior under S |
 | --- | --- | --- |
@@ -96,7 +113,11 @@ Start with these 21 signatures. Each row describes an exact `Cast<source>As<targ
 | String | String, Int, Real, Decimal, Time, Json, VectorFloat32 | Compare `CHAR(1)` truncation, multibyte length, trailing spaces and binary padding. Use a vector such as `[1,2]` to expose missing width checks. |
 | Time | String, Int, Real, Decimal, Time | Separate bad syntax, invalid calendar dates, all-zero dates and partial zeros. Test stored `2024-01-00` converted to DATETIME under S and A. |
 
-For each family include a valid value, NULL, a constant and a column, and an L control. Save each failing direct input for the paired branch tests in step 4. Compare the actual value after successful clipping or rounding. Preserve target precision, scale, signedness and nullability. Run the conversion suites below, then replay all 36 candidate signatures. Treat the remaining 15 as controls, including invalid JSON and mismatched vector dimensions which can fail independently of strictness.
+In 2b, compare values, errors and warning counts with TiDB `pkg/types/time.go` and `pkg/expression/builtin_time.go`. Vary `NO_ZERO_DATE` and `NO_ZERO_IN_DATE` independently for CAST and `DATE()`. Check truncation after fractional digits. Rounding `0000-01-01 23:59:59.999999` to DATETIME(0) must yield `0000-01-02 00:00:00`. In UTC, validate `2024-02-30 00:00:00+01:00` before applying the offset, even under A. Without an offset, the [`allowdate` case](refresh.md#fixture-a-results-47-cases) with `2024-02-31` under A must retain its group.
+
+In 2c, verify the target field metadata reaches each conversion. Compare character limits with byte limits for multibyte text and binary output. Test JSON and vector formatting with a narrow target, malformed JSON and vector dimension mismatches. Some failures are independent of strictness. Check the `CAST AS BINARY(N)` padding limit here and keep the other string functions in step 3d.
+
+For each family include a valid value, NULL, a constant and a column, and an L control. Save each failing direct input for the paired branch tests in step 4. Compare the actual value after successful clipping or rounding. Preserve target precision, scale, signedness and nullability. Run the conversion suites below, then replay all [36 candidate signatures](coverage.md#cast-signatures) across the combined changes.
 
 Validate the input to `SUM(txt)` separately. With `txt='2x'`, root fails under S. These are simplified shapes decoded from the two requests, with the condition and columns labelled for readability.
 
@@ -114,11 +135,11 @@ There are 22 directly sensitive scalar names in the current MV scope, counting a
 
 In a separate change, test `plus.h`, `minus.h`, `multiply.h`, `negate.cpp`, `abs.cpp` and `FunctionsMath.h` for signed and unsigned overflow, non-finite DOUBLE results, EXP and POW. Keep `intloose` failing with empty SQL mode. Test `NO_UNSIGNED_SUBTRACTION` independently. Keep valid NULL results for negative SQRT and nonpositive LOG. Verify the standalone overflow first. Use the same input for the selected and skipped variants of `ifplus` in step 4.
 
-**3b. Dates.** Follow `FunctionsConversion.h`, `FunctionsDateTime.h` and the date arithmetic rewrites in `DAGExpressionAnalyzerHelper.cpp`. Cover DATE, MONTHNAME, DATEDIFF, TIMESTAMPDIFF, DATE_FORMAT, DAYOFWEEK, DAYOFYEAR, LAST_DAY, STR_TO_DATE, DATE_ADD/ADDDATE and DATE_SUB/SUBDATE. Start with stored date columns, then repeat with text and numeric inputs to isolate CAST failures. Vary NO_ZERO_DATE and NO_ZERO_IN_DATE independently. Check month zero versus day zero in LAST_DAY, failed parsing in STR_TO_DATE and adding one day to `9999-12-31`. The `allowdate` case with `2024-02-31` under A must retain its group. An empty result with a successful status still fails this check.
+**3b. Dates.** Step 2b covers the `DATE()` zero-date and warning checks shared with temporal CASTs. For the remaining functions follow `FunctionsConversion.h`, `FunctionsDateTime.h` and the date arithmetic rewrites in `DAGExpressionAnalyzerHelper.cpp`. Cover MONTHNAME, DATEDIFF, TIMESTAMPDIFF, DATE_FORMAT, DAYOFWEEK, DAYOFYEAR, LAST_DAY, STR_TO_DATE, DATE_ADD/ADDDATE and DATE_SUB/SUBDATE. Start with stored date columns, then repeat with text and numeric inputs to isolate CAST failures. Vary NO_ZERO_DATE and NO_ZERO_IN_DATE independently. Check month zero versus day zero in LAST_DAY, failed parsing in STR_TO_DATE and adding one day to `9999-12-31`.
 
 **3c. Network addresses.** In `FunctionsCoding.h` change the path where both IPv6 and IPv4 parsing fail for INET6_ATON. Use the TiDB error policy from `pkg/expression/builtin_miscellaneous.go` and its vectorized counterpart. With `bad='abc'`, `INET6_ATON(bad) IS NOT NULL` fails under S and yields no group under L. Test valid IPv4, IPv6 and SQL NULL. Save the invalid address for the skipped-branch test in step 4. Keep INET_ATON separate pending the baseline decision below.
 
-**3d. Result size.** In `FunctionsString.cpp` check CONCAT, CONCAT_WS, REPEAT, SPACE, LPAD and RPAD before allocating or growing a result. In the conversion code cover `CAST AS BINARY(N)` padding from String, Int, Real, Decimal and Time. Mirror TiDB `pkg/expression/builtin_string.go` and `padZeroForBinaryType`, including the conservative character-width calculation for UTF-8 padding. JSON and vector inputs did not show the same padding error. Keep those controls distinct.
+**3d. Result size.** In `FunctionsString.cpp` check CONCAT, CONCAT_WS, REPEAT, SPACE, LPAD and RPAD before allocating or growing a result. Compare with the step 2c controls for `CAST AS BINARY(N)` padding from String, Int, Real, Decimal and Time. Mirror TiDB `pkg/expression/builtin_string.go` and `padZeroForBinaryType`, including the conservative character-width calculation for UTF-8 padding. JSON and vector inputs did not show the same padding error. Keep those controls distinct.
 
 With a synthetic limit of 8192 bytes, `REPEAT('2x',4096)` and `BINARY(8192)` fit. `REPEAT('2xx',2731)` and `BINARY(8193)` exceed it. Use column arguments to prevent folding. Expect a strict failure or the corresponding loose NULL. Cover zero lengths, empty strings, separators, NULL arguments, multibyte pads and lengths large enough to overflow a naive multiplication. Check sizes with bounded arithmetic before allocation. A missing field must never mean a zero-byte limit.
 
@@ -277,6 +298,8 @@ Use the [original input and result tables](refresh.md), [short-circuit cases](sh
 
 ## Interfaces and Dependencies
 
-Both [TiDB's tipb revision](https://github.com/pingcap/tipb/blob/50c2ce536d1acfea10fbb0c0e895f31f6719eb26/proto/select.proto#L143-L159) and [TiFlash's tipb revision](https://github.com/pingcap/tipb/blob/7c87d589c7b014e94383f5fc0a90e69b79399429/proto/select.proto#L143-L159) already define `optional uint64 sql_mode = 9` and `optional uint64 max_allowed_packet = 13` in `DAGRequest`. Keep the wire format and `ConstructDAGReq` signature unchanged. Use the C++ `has_sql_mode()` and `has_max_allowed_packet()` presence checks. The proposed TiFlash accessor `std::optional<UInt64> DAGContext::getMaxAllowedPacket() const` preserves that distinction. Use the existing `bool canThrow() const` interface when exposing error behavior to expression planning.
+Both [TiDB's tipb revision](https://github.com/pingcap/tipb/blob/50c2ce536d1acfea10fbb0c0e895f31f6719eb26/proto/select.proto#L143-L159) and [TiFlash's tipb revision](https://github.com/pingcap/tipb/blob/7c87d589c7b014e94383f5fc0a90e69b79399429/proto/select.proto#L143-L159) already define `optional uint64 sql_mode = 9` and `optional uint64 max_allowed_packet = 13` in `DAGRequest`. Keep the wire format and `ConstructDAGReq` signature unchanged. TiFlash checks `has_sql_mode()` and `has_max_allowed_packet()` on the wire. Use `DAGContext::hasSQLMode()` and `std::optional<UInt64> DAGContext::getMaxAllowedPacket() const` to distinguish absent fields from explicit zeros. Use the existing `bool canThrow() const` interface when exposing error behavior to expression planning.
 
 Revision note · 2026-12-21. Added the receiver-first sequence, scoped sender change and real-cluster acceptance criteria after inspecting the master request path. Moved short-circuit evaluation to the last TiFlash step so direct operator behavior can be tested independently. Consolidated old-request and skipped-branch checks in step 4 because no intermediate build will ship.
+
+Revision note · 2026-12-30. Recorded the merged receiver policy and split CAST work into three reviews so temporal and string changes can be tested independently against the shared numeric CAST branch.

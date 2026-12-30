@@ -1,6 +1,8 @@
 # Strict SQL mode during TiFlash expression evaluation
 
-This investigation records where materialized view (MV) refresh can commit a result that TiDB would reject. The first goal is to enforce errors during TiFlash evaluation while preserving successful writes. Warning collection, warning order, identical error codes and message text are outside this phase. No execution behavior changes in this document.
+This investigation records where materialized view (MV) refresh can commit a result that TiDB would reject. The first goal is to enforce errors during TiFlash evaluation while preserving successful writes. Check local warnings when a statement downgrades a conversion error. End-to-end warning collection, warning order, identical error codes and message text are outside this phase.
+
+TiFlash merged the request settings and error policy in [#11463](https://github.com/pingcap/tiflash/pull/11463). The [CAST plan](2026-12-16-tiflash-strict-mode/implementation.md#2-align-conversion-semantics-before-aggregation) splits the next step into three reviews. [#11477](https://github.com/pingcap/tiflash/pull/11477) covers numeric conversions and shared CAST behavior. Two independent follow-ups build directly on #11477. One covers temporal conversions and the other covers string, JSON and vector conversions. TiDB request changes and real-cluster validation remain open.
 
 - [Implementation plan, test commands and rollout checks](2026-12-16-tiflash-strict-mode/implementation.md)
 - [Short-circuit evaluation, 36 root predicates and refresh request signatures](2026-12-16-tiflash-strict-mode/short-circuit.md)
@@ -16,7 +18,7 @@ The baseline for each case is `INSERT ... SELECT` evaluated at TiDB root under t
 
 ### Version boundary
 
-The [December 21 plan](2026-12-16-tiflash-strict-mode/implementation.md#surprises--discoveries) uses newer master revisions with the MV statement context changes already present. It distinguishes TiDB root results and serialized requests from the earlier cluster results below.
+The [December 21 audit](2026-12-16-tiflash-strict-mode/implementation.md#surprises--discoveries) uses newer master revisions with the MV statement context changes already present. It distinguishes TiDB root results and serialized requests from the earlier cluster results below.
 
 The measurements used a single-node test deployment with TiDB [02af11a6e8](https://github.com/pingcap/tidb/commit/02af11a6e8e2af00da02f4b027ca3bdd9986ad07) from [PR #74796](https://github.com/pingcap/tidb/pull/74796) (build reported `dirty`), TiFlash [60f351db6](https://github.com/pingcap/tiflash/commit/60f351db6b9207355771deea773d392b4aad71cd), TiKV [055c284ed3](https://github.com/tikv/tikv/commit/055c284ed32d243eefc3df7dadf03dc2558b3fc4) and PD `31aba24fc5`. TiFlash MV branch [9dfacdaa1](https://github.com/pingcap/tiflash/commit/9dfacdaa17743f7a2c9e2982550375b2a54b6178) was reviewed in source only.
 
